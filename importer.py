@@ -39,6 +39,7 @@ COLUMNS = {
     "Discharge date": ("discharged", "date", None),
     "Outcome": ("outcome", "choice", db.OUTCOMES),
     "Notes": ("notes", "text", None),
+    "Residence": ("residence", "text", None),
 }
 FORM = ["health_worker", "pregnant", "vaccinated", "temperature_c", "heart_rate", "breathing_rate",
         "spo2", "spo2_on_oxygen", "systolic_bp", "diastolic_bp", "pneumonia", "respiratory_distress",
@@ -140,28 +141,32 @@ def load(user, data):
         return 0, 0, problems
     try:
         with db.connect() as c:
+            places = {r["name"].lower(): r["name"] for r in c.execute("SELECT name FROM places")}
             wards = {r["name"].lower(): r["id"] for r in c.execute("SELECT id,name FROM fees WHERE kind='ward'")}
             for row in sorted(found, key=lambda r: r["admitted"]):
                 try:
                     if row["ward"].lower() not in wards:
                         raise ValueError(f"ward '{row['ward']}' is not on the Prices and settings tab")
-                    known = c.execute("SELECT id FROM patients WHERE lower(full_name)=lower(?) AND dob=?",
+                    if row["residence"] and row["residence"].lower() not in places:
+                        raise ValueError(f"place '{row['residence']}' is not on the Prices and settings tab")
+                    home = places.get((row["residence"] or "").lower())
+                    known = c.execute("SELECT id,residence FROM patients WHERE lower(full_name)=lower(?) AND dob=?",
                                       (row["full_name"], row["dob"])).fetchone()
+                    if known and home and not known["residence"]:
+                        db.set_residence(c, user, known["id"], home)
                     if known and c.execute("SELECT 1 FROM admissions WHERE patient_id=? AND admitted=?",
                                            (known["id"], row["admitted"])).fetchone():
                         skipped += 1
                         continue
                     patient = {"id": known["id"]} if known else {
-                        k: row[k] for k in ("full_name", "dob", "sex", "phone")}
+                        **{k: row[k] for k in ("full_name", "dob", "sex", "phone")}, "residence": home}
                     aid = db.admit_in(c, user, patient, {
                         **{k: row[k] for k in ("admitted", "onset", "covid_status", "severity")},
-                        "coverage_pct": row["coverage_pct"] or 0, "ward_id": wards[row["ward"].lower()]},
+                        "notes": row["notes"], "coverage_pct": row["coverage_pct"] or 0, "ward_id": wards[row["ward"].lower()]},
                         {k: row[k] if row[k] is not None else
                          ("Unknown" if k in ("health_worker", "pregnant", "vaccinated") else None) for k in FORM})
                     if row["discharged"]:
                         db.discharge_in(c, user, aid, row["discharged"], row["outcome"], row["notes"])
-                    elif row["notes"]:
-                        c.execute("UPDATE admissions SET notes=? WHERE id=?", (row["notes"], aid))
                     added += 1
                 except ValueError as err:
                     problems.append(f"Row {row['row']}: {err}")

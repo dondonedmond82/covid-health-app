@@ -6,7 +6,10 @@ A web app to manage COVID-19 patient admissions and hospital fees. It is written
 - **Admissions:** patient details, vital signs, symptoms, ward, and a suggested severity that a clinician confirms
 - **Import:** load patients from Excel files
 - **Patients:** ward and ICU transfers, discharge and outcome, export without names
-- **Fees:** automatic bed-days, services, insurance cover, payments and invoices
+- **Fees:** automatic bed-days, services, insurance cover, payments and PDF invoices
+- **Graphs:** line, area, bar, horizontal bar, histogram, pie, scatter, box plot, heatmap, map and table,
+  each with a description, plus drop-down filters, legends and tooltips
+- **Traceability:** every change goes into a hash-linked chain of blocks, so altered records can be detected
 
 ## Install
 
@@ -25,6 +28,9 @@ Double-click the script again for a menu to start, stop, back up or update the a
 | `app.py` | Web pages |
 | `db.py` | Database and billing rules |
 | `importer.py` | Excel import |
+| `charts.py` | Graphs |
+| `invoice_pdf.py` | PDF invoices |
+| `world.txt` | Country outlines for the map, from Natural Earth (public domain) |
 | `Dockerfile`, `docker-compose.yml` | Container setup |
 | `samples/` | Excel files with invented patients, if included |
 | `upload-to-github.bat` | Uploads the project to GitHub |
@@ -35,6 +41,8 @@ what it installs.
 ## Important
 
 This is a demonstration, not a certified medical record system and not a WHO product. Prices are samples.
+The traceability chain is kept on one computer. It shows changes made outside the app, but it is not a public
+blockchain: someone with full control of the computer could rebuild it.
 Never commit real patient data, `users.json`, `.env` or backups.
 
 The admission, ICU and outcome fields are modelled on the

@@ -1,20 +1,26 @@
 """COVID-19 patient admissions and fees, a Panel web app."""
+import hashlib
 import io
 import json
-from datetime import date
+import zipfile
+from datetime import date, datetime, timedelta
 from html import escape
 
 import pandas as pd
 import panel as pn
 
+import charts
 import db
 import importer
+import invoice_pdf
 
 pn.extension("tabulator", notifications=True, sizing_mode="stretch_width")
 db.init()
 USER = pn.state.user or "local"
 CONF = db.settings()
 CUR = CONF["currency"]
+FILLED = (":host .bk-btn, :host .bk-btn a {background: #0b6e99 !important; color: white !important;}"
+          ":host .bk-btn[disabled] {opacity: .5;}")
 ACTIVE = ".bk-btn.bk-active, .bk-btn.bk-active:hover {color: white !important; font-weight: 600}"
 
 
@@ -55,17 +61,55 @@ def csv_file(records):
     return io.BytesIO(df.to_csv(index=False).encode("utf-8-sig"))
 
 
+CARD = {"background": "white", "border-radius": "12px", "padding": "14px 20px 18px", "margin-bottom": "18px",
+        "border": "1px solid #e3e9ef", "box-shadow": "0 1px 3px rgba(16, 42, 67, .07)"}
+
+
+def card(*parts, **kw):
+    parts = [pn.pane.HTML(f"<h3 style='margin:4px 0 8px;font-size:17px;color:#102a43'>{x[4:]}</h3>")
+             if isinstance(x, str) and x.startswith("### ") else x for x in parts]
+    return pn.Column(*parts, styles=CARD, **kw)
+
+
+def gap():
+    return pn.Spacer(width=18, height=1, sizing_mode="fixed")
+
+
+def icon(path):
+    """Line icons drawn here, so that no icon font is downloaded."""
+    return ("<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20' viewBox='0 0 24 24' fill='none' "
+            f"stroke='currentColor' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'>{path}</svg>")
+
+
+ICONS = {
+    "Overview": "<path d='M4 11l8-7 8 7v9h-5v-6H9v6H4z'/>",
+    "Graphs": "<path d='M4 4v16h16M8 16v-4M12 16V8M16 16v-6'/>",
+    "Admit a patient": "<circle cx='10' cy='8' r='4'/><path d='M3 20c0-4 3-6 7-6 2 0 4 .6 5 1.6M18 14v6M15 17h6'/>",
+    "Import from Excel": "<path d='M12 4v11M8 11l4 4 4-4M4 19h16'/>",
+    "Patients": "<circle cx='9' cy='8' r='3.5'/><path d='M3 20c0-4 2.500-6 6-6s6 2 6 6M16 5a3.500 3.500 0 010 6.500M18 14.500c2 .8 3 2.700 3 5.500'/>",
+    "Fees and invoices": "<path d='M6 3h12v18l-3-2-3 2-3-2-3 2zM9 8h6M9 12h6'/>",
+    "Check an invoice": "<path d='M6 3h9l4 4v14H6zM9.500 14l2 2 4-4.500'/>",
+    "Traceability": "<path d='M9 15l6-6M11 6l1-1a4 4 0 016 6l-1 1M13 18l-1 1a4 4 0 01-6-6l1-1'/>",
+    "Prices and settings": "<path d='M4 7h9M17 7h3M4 17h3M11 17h9'/><circle cx='15' cy='7' r='2'/><circle cx='9' cy='17' r='2'/>",
+    "beds": "<path d='M3 6v13M3 15h18v4M21 15v-2a3 3 0 00-3-3h-8v5'/><circle cx='6.500' cy='11.500' r='1.500'/>",
+    "pulse": "<path d='M3 12h4l2-6 4 12 2-6h6'/>",
+    "money": "<rect x='3' y='6' width='18' height='12' rx='2'/><circle cx='12' cy='12' r='2.500'/>",
+}
+
 # ---------------------------------------------------------------- Overview
 numbers = pn.pane.HTML()
-ward_table = table(paged=False)
+ward_table = table(paged=False, layout="fit_data_stretch")
 severity_table = table(paged=False)
 demo_btn = pn.widgets.Button(name="Load demo patients", button_type="primary", width=200)
 demo_box = pn.Column(pn.pane.Markdown("No patients yet. Admit one, or load four invented patients to look around."),
                      demo_btn)
 demo_btn.on_click(lambda e: attempt(lambda: db.load_demo(USER), "Demo patients loaded."))
-overview = pn.Column(numbers, demo_box,
-                     pn.Row(pn.Column("### Beds by ward", ward_table),
-                            pn.Column("### Current patients by severity", severity_table)))
+demo_box.styles = CARD
+beds_chart = pn.Column()
+overview = pn.Column(numbers, demo_box, beds_chart,
+                     pn.Row(card("### Beds by ward", ward_table),
+                            gap(),
+                            card("### Current patients by severity", severity_table)))
 
 # ------------------------------------------------- Admit (WHO CRF Module 1)
 NEW = "New patient"
@@ -74,7 +118,8 @@ name = pn.widgets.TextInput(name="Full name *")
 dob = pn.widgets.DatePicker(name="Date of birth *", start=date(1900, 1, 1), end=date.today())
 sex = pn.widgets.Select(name="Sex at birth", options=["Female", "Male", "Not specified"])
 phone = pn.widgets.TextInput(name="Phone")
-new_patient = pn.Column(pn.Row(name, dob), pn.Row(sex, phone))
+residence = pn.widgets.Select(name="Place of residence")
+new_patient = pn.Column(pn.Row(name, dob), pn.Row(sex, phone, residence))
 admitted = pn.widgets.DatePicker(name="Admission date *", value=date.today())
 onset = pn.widgets.DatePicker(name="Symptom onset")
 covid = pn.widgets.Select(name="COVID-19 status", options=db.COVID_STATUS)
@@ -131,7 +176,7 @@ def do_admit(_):
             raise ValueError("Choose the severity.")
         patient = {"id": record.value} if record.value else {
             "full_name": name.value_input or name.value, "dob": iso(dob.value),
-            "sex": sex.value, "phone": phone.value}
+            "sex": sex.value, "phone": phone.value, "residence": residence.value}
         form = {"health_worker": worker.value, "pregnant": pregnant.value, "vaccinated": vaccinated.value,
                 "temperature_c": temp.value, "heart_rate": heart.value, "breathing_rate": resp.value,
                 "spo2": spo2.value, "spo2_on_oxygen": oxygen.value, "systolic_bp": systolic.value,
@@ -147,17 +192,19 @@ def do_admit(_):
             w.value = v
         severity.value = None
         admitted.value = date.today()
+        residence.value = None
 
 
 admit_btn.on_click(do_admit)
 admit_tab = pn.Column(
-    "### Patient", record, new_patient,
-    "### Admission", pn.Row(admitted, onset, covid), pn.Row(ward, coverage),
-    pn.Row(worker, pregnant, vaccinated),
-    "### Vital signs", pn.Row(temp, heart, resp), pn.Row(spo2, systolic, diastolic),
-    pn.Row(oxygen, pneumonia), pn.Row(distress, critical),
-    "### Clinical", pn.Row(symptoms, conditions), hint, "**Severity (required)**", severity, admit_btn,
-    max_width=1000)
+    card("### 1. Patient", record, new_patient),
+    card("### 2. Admission", pn.Row(admitted, onset, covid), pn.Row(ward, coverage),
+         pn.Row(worker, pregnant, vaccinated)),
+    card("### 3. Vital signs", pn.Row(temp, heart, resp), pn.Row(spo2, systolic, diastolic),
+         pn.Row(oxygen, pneumonia), pn.Row(distress, critical)),
+    card("### 4. Symptoms and severity", pn.Row(symptoms, conditions), hint, "**Severity (required)**", severity,
+         admit_btn),
+    max_width=1050)
 
 # ------------------------------------------------------------- Excel import
 files = pn.widgets.FileInput(accept=".xlsx", multiple=True)
@@ -193,8 +240,7 @@ def do_import(_):
 
 
 import_btn.on_click(do_import)
-import_tab = pn.Column(
-    "### Load patients from Excel",
+import_tab = card(
     "Choose one or more .xlsx files with a sheet named **Patients**. A file with an error is not loaded at all. "
     "An admission with the same name, birth date and admission date is skipped, so loading a file twice is safe.",
     files, import_btn, import_result, max_width=1000)
@@ -256,10 +302,11 @@ move_btn.on_click(lambda e: attempt(lambda: db.transfer(USER, open_case.value, m
                                     "Patient transferred."))
 out_btn.on_click(do_discharge)
 patients_tab = pn.Column(
-    pn.Row(search, pn.Column("Show", show)), patient_table, export,
-    "### Update an admitted patient", open_case, details,
-    pn.Row(pn.Column("#### Transfer ward or ICU", move_ward, move_day, move_sev, move_btn),
-           pn.Column("#### Discharge", out_day, outcome, out_notes, out_ok, out_btn)))
+    card(pn.Row(search, pn.Column(pn.pane.HTML("Show", margin=(5, 10, 0, 10)), show)), patient_table, export),
+    card("### Update an admitted patient", open_case, details),
+    pn.Row(card("### Transfer ward or ICU", move_ward, move_day, move_sev, move_btn),
+           gap(),
+           card("### Discharge", out_day, outcome, out_notes, out_ok, out_btn)))
 
 
 def deidentified():
@@ -289,7 +336,12 @@ reference = pn.widgets.TextInput(name="Receipt or reference (never a card number
 pay_btn = pn.widgets.Button(name="Record payment", button_type="primary", width=160)
 void_pick = pn.widgets.Select(name="Entry to void")
 void_btn = pn.widgets.Button(name="Void entry", button_type="danger", width=160)
-invoice_dl = pn.widgets.FileDownload(label="Download invoice", filename="invoice.html", width=200)
+invoice_dl = pn.widgets.FileDownload(label="Download invoice (PDF)", filename="invoice.pdf", width=220,
+                                     button_type="primary", stylesheets=[FILLED])
+bulk_which = pn.widgets.Select(name="Admissions", options={"Finished stays": "done", "Still admitted": "open", "All": "all"})
+bulk_count = pn.widgets.IntInput(name="How many, newest first", value=20, start=1, end=200)
+bulk_dl = pn.widgets.FileDownload(label="Download invoices (ZIP)", filename="invoices.zip", width=260,
+                                  button_type="primary", stylesheets=[FILLED])
 
 
 def invoice_html(inv):
@@ -316,12 +368,28 @@ def invoice_html(inv):
 
 
 def invoice_file():
-    inv = db.invoice(fee_case.value)
-    invoice_dl.filename = f"invoice_A{fee_case.value:05d}.html"
-    return io.BytesIO((
-        "<!doctype html><meta charset='utf-8'><title>Invoice</title><style>body{font:15px sans-serif;"
-        "max-width:800px;margin:40px auto}td,th{border-bottom:1px solid #ccc}</style>"
-        f"<h1>{escape(CONF['facility'])}</h1><h2>Invoice, {date.today()}</h2>{invoice_html(inv)}").encode())
+    number, pdf = db.issue_invoice(USER, fee_case.value, invoice_pdf.render)
+    invoice_dl.filename = f"{number}.pdf"
+    return io.BytesIO(pdf)
+
+
+def bulk_file():
+    wanted = [a for a in CASES.values() if bulk_which.value == "all" or bool(a["discharged"]) == (bulk_which.value == "done")]
+    if not wanted:
+        raise ValueError("No admissions match.")
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        for a in wanted[:bulk_count.value or 20]:
+            number, pdf = db.issue_invoice(USER, a["id"], invoice_pdf.render)
+            z.writestr(f"{number}_A{a['id']:05d}.pdf", pdf)
+    out.seek(0)
+    return out
+
+
+def bulk_ready(*_):
+    n = sum(bulk_which.value == "all" or bool(a["discharged"]) == (bulk_which.value == "done") for a in CASES.values())
+    n = min(n, bulk_count.value or 20)
+    bulk_dl.label, bulk_dl.disabled = f"Download {n} invoice{'' if n == 1 else 's'} (ZIP)", not n
 
 
 def show_bill(*_):
@@ -357,12 +425,19 @@ charge_btn.on_click(lambda e: attempt(lambda: db.add_charge(USER, fee_case.value
 pay_btn.on_click(do_pay)
 void_btn.on_click(do_void)
 invoice_dl.callback = invoice_file
+bulk_dl.callback = bulk_file
+bulk_which.param.watch(bulk_ready, "value")
+bulk_count.param.watch(bulk_ready, "value")
 fees_tab = pn.Column(
-    fee_case,
-    pn.Row(pn.Column(bill, invoice_dl, min_width=420),
-           pn.Column("#### Add a charge", service, pn.Row(qty, charge_day), charge_btn,
-                     "#### Record a payment", pn.Row(amount, method), reference, pay_btn,
-                     "#### Correct a mistake (admin)", void_pick, void_btn, max_width=460)))
+    card(fee_case),
+    pn.Row(pn.Column(card("### Bill", bill, invoice_dl),
+                     card("### Many invoices at once", "Makes one PDF per admission and records each one, so the "
+                          "PDFs can be checked on the **Check an invoice** page.", pn.Row(bulk_which, bulk_count), bulk_dl),
+                     min_width=400),
+           gap(),
+           pn.Column(card("### Add a charge", service, pn.Row(qty, charge_day), charge_btn),
+                     card("### Record a payment", pn.Row(amount, method), reference, pay_btn),
+                     card("### Correct a mistake", void_pick, void_btn, visible=USER == "admin"), max_width=460)))
 
 # ----------------------------------------------------- Prices and settings
 fee_table = table()
@@ -381,15 +456,174 @@ s_currency = pn.widgets.TextInput(name="Currency code", value=CUR, max_length=5)
 s_btn = pn.widgets.Button(name="Save settings", button_type="primary", width=160)
 s_btn.on_click(lambda e: attempt(lambda: db.save_settings(USER, s_facility.value, s_currency.value),
                                  "Saved. Reload the page to see it everywhere."))
-audit_table = table()
 is_admin = USER == "admin"
+place_table = table()
+p_name = pn.widgets.TextInput(name="Place")
+p_lat = pn.widgets.FloatInput(name="Latitude", value=None, step=0.01)
+p_lon = pn.widgets.FloatInput(name="Longitude", value=None, step=0.01)
+p_btn = pn.widgets.Button(name="Save place", button_type="primary", width=160)
+p_btn.on_click(lambda e: attempt(lambda: db.save_place(USER, p_name.value_input or p_name.value, p_lat.value,
+                                                       p_lon.value), "Place saved."))
 settings_tab = pn.Column(
-    "### Prices", "The prices installed with the app are samples. New prices apply to new charges and "
-    "new ward stays; existing bills keep the price they started with.", fee_table,
-    pn.Column("#### Add or update a price", f_name, pn.Row(f_kind, f_price), ward_only, f_btn,
-              "### Facility", pn.Row(s_facility, s_currency), s_btn,
-              "### Activity log", visible=is_admin),
-    pn.Column(audit_table, visible=is_admin))
+    card("### Prices", "The prices installed with the app are samples. New prices apply to new charges and "
+         "new ward stays; existing bills keep the price they started with.", fee_table),
+    pn.Column(card("### Add or update a price", f_name, pn.Row(f_kind, f_price), ward_only, f_btn),
+              card("### Facility", pn.Row(s_facility, s_currency), s_btn),
+              card("### Places for the map", "The list starts with French cities as samples.",
+                   pn.Row(p_name, p_lat, p_lon), p_btn, place_table), visible=is_admin))
+
+# ------------------------------------------------------------------ Graphs
+ALL = "All"
+g_show = pn.widgets.Select(name="Graph", options={"All graphs": "All graphs", **{f"{t} ({g[0].lower()})": t for t, g in charts.GRAPHS.items()}})
+g_period = pn.widgets.Select(name="Admitted", options={"Any time": None, "Last 7 days": 7, "Last 30 days": 30,
+                                                       "Last 90 days": 90})
+g_ward = pn.widgets.Select(name="Ward", options=[ALL])
+g_severity = pn.widgets.Select(name="Severity", options=[ALL] + db.SEVERITIES)
+g_sex = pn.widgets.Select(name="Sex", options=[ALL, "Female", "Male", "Not specified"])
+g_count = pn.pane.Markdown()
+g_area = pn.Column()
+
+
+def graph_data():
+    return {"wards": [w["name"] for w in db.rows("SELECT name FROM fees WHERE kind='ward' ORDER BY id")],
+            "stays": db.rows("SELECT s.*,f.name ward FROM stays s JOIN fees f ON f.id=s.ward_id "
+                             "ORDER BY s.admission_id,s.id"),
+            "places": {p["name"]: (p["lat"], p["lon"]) for p in db.rows("SELECT * FROM places")}, "currency": CUR}
+
+
+def graph_card(title, rows, data, height=None):
+    """One graph with its description on the left."""
+    kind, draw, about, reading, fact = charts.GRAPHS[title]
+    drawn = draw(rows, **data)
+    if drawn is None:
+        drawn = pn.pane.Markdown("No data recorded for this graph.")
+    elif height and hasattr(drawn, "toolbar"):
+        drawn.height = height
+    text = pn.pane.HTML(
+        f"<div style='font-size:14px;line-height:1.5;color:#334155'>"
+        f"<span style='background:#e3f1f7;color:#0b5a7e;border-radius:20px;padding:3px 11px;font-size:12px'>{kind}</span>"
+        f"<h3 style='margin:12px 0 6px;font-size:18px;line-height:1.3;color:#102a43'>{escape(title)}</h3>"
+        f"<p style='margin:0 0 12px'>{escape(about)}</p>"
+        f"<p style='margin:0 0 12px'><b>How to read it</b><br>{escape(reading)}</p>"
+        f"<p style='margin:0;border-top:1px solid #e3e9ef;padding-top:12px;color:#102a43'><b>In this selection</b><br>"
+        f"{escape(fact(rows))}</p></div>", min_width=250, max_width=250, margin=(5, 24, 5, 0))
+    return pn.Row(text, drawn, styles=CARD)
+
+
+def show_graphs(*_):
+    if PAGE["now"] == "Overview":
+        beds_chart.objects = [graph_card("Occupied beds by ward", charts.frame(CASES.values()), graph_data(), 300)
+                              ] if CASES else []
+    if PAGE["now"] != "Graphs":
+        return
+    start = (date.today() - timedelta(days=g_period.value - 1)).isoformat() if g_period.value else ""
+    chosen = [a for a in CASES.values() if a["admitted"] >= start and g_ward.value in (ALL, a["ward"])
+              and g_severity.value in (ALL, a["severity"]) and g_sex.value in (ALL, a["sex"])]
+    g_count.object = (f"**{len(chosen)}** of {len(CASES)} admissions. Ward means the patient's latest ward. "
+                      "Point at a graph for details; use the tools above it to zoom or save a picture.")
+    if not chosen:
+        g_area.objects = [card("No admissions match. Change the menus above, or load patients first.")]
+        return
+    rows, data, one = charts.frame(chosen), graph_data(), g_show.value != "All graphs"
+    g_area.objects = [graph_card(t, rows, data, 520 if one else 330)
+                      for t in ([g_show.value] if one else charts.GRAPHS)]
+
+
+for w in (g_show, g_period, g_ward, g_severity, g_sex):
+    w.param.watch(show_graphs, "value")
+graphs_tab = pn.Column(card(pn.Row(g_show, g_period, g_ward, g_severity, g_sex), g_count), g_area)
+
+# ------------------------------------------------------------ Traceability
+verify_btn = pn.widgets.Button(name="Verify all records", button_type="primary", width=200)
+verify_out = pn.pane.Alert("Nothing checked yet.", alert_type="light")
+pdf_in = pn.widgets.FileInput(accept=".pdf", multiple=True)
+pdf_out = pn.pane.HTML("<p style='color:#52606d'>No file checked yet.</p>")
+b_ref = pn.widgets.Select(name="Record", options=[ALL])
+b_action = pn.widgets.Select(name="Action", options=[ALL])
+block_table = table(layout="fit_data_stretch")
+
+
+def do_verify(_):
+    count, problems, last = db.verify_ledger()
+    if problems:
+        verify_out.alert_type = "danger"
+        verify_out.object = (f"**{len(problems)} problem(s) found in {count} blocks.**\n\n"
+                             + "\n".join(f"- {escape(p)}" for p in problems[:20]))
+    else:
+        verify_out.alert_type = "success"
+        verify_out.object = (f"**All {count} blocks and their records match.** Last block: {count - 1}. "
+                             f"Its fingerprint: `{last}`. Write it down elsewhere to compare later.")
+
+
+CHECKED = []
+report_dl = pn.widgets.FileDownload(label="Download check report (PDF)", filename="invoice_check_report.pdf", width=260,
+                                    button_type="primary", stylesheets=[FILLED], visible=False)
+report_dl.callback = lambda: io.BytesIO(invoice_pdf.report(
+    db.settings(), USER, datetime.now().strftime("%Y-%m-%d %H:%M"), CHECKED, db.verify_ledger()))
+try_case = pn.widgets.Select(name="Admission")
+try_dl = pn.widgets.FileDownload(label="Make invoice (PDF)", filename="invoice.pdf", width=220, button_type="primary",
+                                 stylesheets=[FILLED])
+
+
+def try_file():
+    number, pdf = db.issue_invoice(USER, try_case.value, invoice_pdf.render)
+    try_dl.filename = f"{number}.pdf"
+    return io.BytesIO(pdf)
+
+
+try_dl.callback = try_file
+
+
+def check_pdf(event):
+    if not event.new:
+        return
+    names = pdf_in.filename if isinstance(pdf_in.filename, list) else [pdf_in.filename]
+    files_in = event.new if isinstance(event.new, list) else [event.new]
+    out = []
+    CHECKED.clear()
+    for title, content in zip(names, files_in):
+        found = db.check_invoice(content)
+        if found and found["intact"]:
+            ink, tint, verdict = "#05603a", "#e4f6ee", "Genuine and unchanged"
+            about = (f"{found['number']}, admission A{found['admission_id']:05d}, {found['full_name']}, "
+                     f"issued {found['issued']}, block {found['block']}")
+        elif found:
+            ink, tint, verdict = "#93540a", "#fdf1df", "Record altered"
+            about = f"The app issued {found['number']}, but its record no longer matches the ledger"
+        else:
+            ink, tint, verdict = "#b42318", "#fdeceb", "Not recognised"
+            about = "This file was changed, or this app did not issue it"
+        out.append(f"<div style='background:{tint};color:{ink};border-radius:8px;padding:11px 14px;margin:0 0 8px'>"
+                   f"<b>{verdict}:</b> {escape(title or 'PDF')}<br>{escape(about)}.</div>")
+        CHECKED.append({"file": title or "PDF", "verdict": verdict, "about": about, "ok": bool(found and found["intact"]),
+                        "sha256": hashlib.sha256(content).hexdigest()})
+    pdf_out.object = "".join(out)
+    report_dl.visible = True
+
+
+def show_blocks(*_):
+    found = db.rows("SELECT * FROM blocks WHERE (?='All' OR ref=?) AND (?='All' OR action=?) "
+                    "ORDER BY idx DESC LIMIT 1000", (b_ref.value, b_ref.value, b_action.value, b_action.value))
+    block_table.value = pd.DataFrame(
+        [{"Block": b["idx"], "Time": b["at"].replace("T", " "), "User": b["user"], "Action": b["action"],
+          "Record": b["ref"], "Detail": b["detail"], "Previous": b["prev_hash"][:12], "Fingerprint": b["hash"][:12]}
+         for b in found], columns=["Block", "Time", "User", "Action", "Record", "Detail", "Previous", "Fingerprint"])
+
+
+verify_btn.on_click(do_verify)
+pdf_in.param.watch(check_pdf, "value")
+b_ref.param.watch(show_blocks, "value")
+b_action.param.watch(show_blocks, "value")
+check_tab = pn.Column(card("### Choose an invoice PDF to check that it is genuine and unchanged.",
+                 "Only the original PDF files that this app made are recognised. You can choose several. A scan, a photo, a "
+                 "re-saved copy or an Excel file cannot be checked.", pdf_in, pdf_out, report_dl),
+    card("### No PDF yet? Make one here", "Choose an admission and save its invoice. Then choose that file above.",
+         try_case, try_dl), max_width=1000)
+trace_tab = pn.Column(
+    card("### Check every record", "Every change is written to a chain of blocks. Each block holds the fingerprint of the one "
+    "before it, so a later change to a block or a record shows up here. The chain is kept on this computer; it is not "
+    "a public blockchain.", verify_btn, verify_out),
+    card("### Blocks", pn.Row(b_ref, b_action), block_table))
 
 CASES = {}
 
@@ -405,12 +639,13 @@ def show_patients(*_):
     q = search.value_input.strip().lower()
     found = [a for a in CASES.values() if (show.value == "All admissions" or not a["discharged"])
              and q in label(a).lower()]
+    ended = ["Discharged", "Outcome"] if show.value == "All admissions" else []
     patient_table.value = pd.DataFrame(
         [{"No.": f"A{a['id']:05d}", "Name": a["full_name"], "Age": db.age_on(a["dob"], date.today().isoformat()),
           "Admitted": a["admitted"], "Ward": a["ward"], "COVID-19": a["covid_status"], "Severity": a["severity"],
           "Discharged": a["discharged"] or "", "Outcome": a["outcome"] or "",
           f"Balance ({CUR})": db.money(a["balance"])} for a in found],
-        columns=["No.", "Name", "Age", "Admitted", "Ward", "COVID-19", "Severity", "Discharged", "Outcome",
+        columns=["No.", "Name", "Age", "Admitted", "Ward", "COVID-19", "Severity", *ended,
                  f"Balance ({CUR})"])
 
 
@@ -427,14 +662,19 @@ def refresh(*_):
     used = {w["name"]: sum(a["ward"] == w["name"] for a in current) for w in wards}
     icu = sum(used[w["name"]] for w in wards if w["icu"])
     owed = sum(max(a["balance"], 0) for a in CASES.values())
-    cards = [("Currently admitted", len(current)), ("In intensive care", icu),
-             ("Free beds", sum(max(w["beds"] - used[w["name"]], 0) for w in wards)),
-             ("Admitted today", sum(a["admitted"] == date.today().isoformat() for a in CASES.values())),
-             (f"Patients owe ({CUR})", db.money(owed))]
-    numbers.object = "<div style='display:flex;flex-wrap:wrap;gap:12px'>" + "".join(
-        f"<div style='flex:1;min-width:150px;padding:14px 18px;border:1px solid #8885;border-radius:8px'>"
-        f"<div style='font-size:14px'>{escape(t)}</div><div style='font-size:28px;font-weight:600'>{v}</div></div>"
-        for t, v in cards) + "</div>"
+    tiles = [("Currently admitted", len(current), "beds", "#0b6e99", "#e3f1f7"),
+             ("In intensive care", icu, "pulse", "#b42318", "#fdeceb"),
+             ("Free beds", sum(max(w["beds"] - used[w["name"]], 0) for w in wards), "beds", "#067647", "#e4f6ee"),
+             ("Admitted today", sum(a["admitted"] == date.today().isoformat() for a in CASES.values()),
+              "Admit a patient", "#5b3cc4", "#eeeafc"),
+             (f"Patients owe ({CUR})", db.money(owed), "money", "#93540a", "#fdf1df")]
+    numbers.object = "<div style='display:flex;flex-wrap:wrap;gap:16px;margin-bottom:18px'>" + "".join(
+        f"<div style='flex:1;min-width:165px;padding:16px 18px;background:white;border:1px solid #e3e9ef;"
+        f"border-radius:12px;box-shadow:0 1px 3px rgba(16,42,67,.07);display:flex;gap:14px;align-items:center'>"
+        f"<span style='display:inline-flex;padding:10px;border-radius:10px;color:{ink};background:{tint}'>{icon(ICONS[i])}</span>"
+        f"<div><div style='font-size:13px;color:#52606d'>{escape(t)}</div>"
+        f"<div style='font-size:25px;font-weight:650;color:#102a43;white-space:nowrap'>{v}</div></div></div>"
+        for t, v, i, ink, tint in tiles) + "</div>"
     demo_box.visible = not CASES
     ward_table.value = pd.DataFrame([{"Ward": w["name"], "Occupied": used[w["name"]], "Beds": w["beds"],
                                       "Free": w["beds"] - used[w["name"]]} for w in wards])
@@ -452,27 +692,95 @@ def refresh(*_):
     keep(service, {f"{f['name']} ({db.money(f['price'])})": f["id"] for f in fees if f["kind"] == "service"})
     keep(open_case, {label(a): a["id"] for a in current})
     keep(fee_case, {label(a): a["id"] for a in CASES.values()})
+    keep(try_case, fee_case.options)
+    try_dl.disabled = not CASES
     move_btn.disabled = out_btn.disabled = not current
     fee_table.value = pd.DataFrame([{"Name": f["name"], "Type": "Ward, per day" if f["kind"] == "ward" else "Service",
                                      f"Price ({CUR})": db.money(f["price"]),
                                      "Beds": f["beds"] if f["kind"] == "ward" else ""} for f in fees])
+    places = db.rows("SELECT * FROM places ORDER BY name")
+    keep(residence, {"Not recorded": None, **{p["name"]: p["name"] for p in places}})
+    names = [ALL] + [w["name"] for w in wards]
+    keep(g_ward, dict(zip(names, names)))
     if is_admin:
-        audit_table.value = pd.DataFrame(db.rows("SELECT at,user,action,detail FROM audit ORDER BY id DESC LIMIT 500"),
-                                         columns=["at", "user", "action", "detail"])
+        place_table.value = pd.DataFrame(places, columns=["name", "lat", "lon"]).rename(
+            columns={"name": "Place", "lat": "Latitude", "lon": "Longitude"})
+        for menu, column in ((b_ref, "ref"), (b_action, "action")):
+            found = [ALL] + [x["v"] for x in db.rows(f"SELECT DISTINCT {column} v FROM blocks WHERE {column}<>'' ORDER BY v")]
+            keep(menu, dict(zip(found, found)))
+        show_blocks()
     show_patients()
     show_details()
     show_bill()
+    bulk_ready()
+    show_graphs()
 
 
-refresh()
+# -------------------------------------------------------------- Navigation
+# group: (page, short name in the address, content, line under the title)
+MENU = {
+    "Dashboard": [("Overview", "overview", overview, "Beds, severity and open bills right now."),
+                  ("Graphs", "graphs", graphs_tab, "Choose a graph and filter it with the menus.")],
+    "Patients": [("Admit a patient", "admit", admit_tab, "Record a new admission, step by step."),
+                 ("Import from Excel", "import", import_tab, "Load many admissions at once."),
+                 ("Patients", "patients", patients_tab, "Find patients, move them between wards or discharge them.")],
+    "Billing": [("Fees and invoices", "fees", fees_tab, "Add charges and payments, and download the invoice."),
+                ("Check an invoice", "check", check_tab, "Find out whether an invoice PDF is genuine.")],
+    "Control": ([("Traceability", "traceability", trace_tab, "See every change and check that nothing was altered.")]
+                if is_admin else [])
+    + [("Prices and settings", "settings", settings_tab, "Prices, wards, facility details and map places.")],
+}
+PAGES = {p[0]: p for group in MENU.values() for p in group}
+LINKS = {p[1]: p[0] for p in PAGES.values()}
+PAGE = {"now": "Overview"}
+LINK = """:host {margin: 1px 0;}
+:host .bk-btn, :host .bk-btn:hover, :host .bk-btn:focus {display: flex; justify-content: flex-start; align-items: center;
+ gap: 11px; width: 100%; padding: 9px 12px; border: 0; border-radius: 8px; box-shadow: none; font-size: 14.5px; text-align: left;
+ background: transparent !important; color: #334155 !important;}
+:host .bk-btn:hover {background: #e3e9ef !important;}
+:host .bk-btn:focus-visible {outline: 2px solid #0b6e99;}"""
+CHOSEN = LINK + """
+:host .bk-btn, :host .bk-btn:hover, :host .bk-btn:focus {background: #0b6e99 !important; color: white !important; font-weight: 600;}"""
+title_bar = pn.pane.HTML(margin=(4, 0, 14, 0))
+page_area = pn.Column()
+links, sidebar = {}, []
+for group, items in MENU.items():
+    sidebar.append(pn.pane.HTML(f"<div style='font-size:12px;font-weight:600;color:#66788a;padding:10px 12px 2px'>{group}</div>",
+                                margin=0))
+    for page, *_ in items:
+        links[page] = pn.widgets.Button(name=page, icon=icon(ICONS[page]), icon_size="20px", stylesheets=[LINK], margin=(1, 0))
+        links[page].on_click(lambda e, page=page: go(page))
+        sidebar.append(links[page])
+
+
+def go(page):
+    before, PAGE["now"] = PAGE["now"], page
+    _, address, content, line = PAGES[page]
+    links[before].stylesheets, links[page].stylesheets = [LINK], [CHOSEN]
+    title_bar.object = (f"<h1 style='margin:0;font-size:25px;color:#102a43'>{page}</h1>"
+                        f"<div style='font-size:15px;color:#52606d;margin-top:3px'>{line}</div>")
+    refresh()
+    page_area.objects = [content]
+    if pn.state.location and pn.state.location.hash != "#" + address:
+        pn.state.location.hash = "#" + address
+
+
+def follow_address(*_):
+    page = LINKS.get((pn.state.location.hash or "").lstrip("#"))
+    if page and page != PAGE["now"]:
+        go(page)
+
+
+go(LINKS.get((pn.state.location.hash or "").lstrip("#"), "Overview") if pn.state.location else "Overview")
 update_hint()
-tabs = pn.Tabs(("Overview", overview), ("Admit", admit_tab), ("Import", import_tab), ("Patients", patients_tab),
-               ("Fees", fees_tab), ("Prices and settings", settings_tab))
-tabs.param.watch(refresh, "active")
+if pn.state.location:
+    pn.state.location.param.watch(follow_address, "hash")
 pn.template.FastListTemplate(
-    title=CONF["facility"], accent="#0b6e99", main_layout=None, font_url="", theme_toggle=False,
-    header=[pn.pane.HTML(f"<div style='text-align:right;color:white'>{escape(USER)} &nbsp; "
+    title=CONF["facility"], accent="#0b6e99", header_background="#0b4f6c", background_color="#f4f7fa", main_layout=None,
+    font_url="", theme_toggle=False, sidebar=sidebar, sidebar_width=250, main_max_width="1500px",
+    header=[pn.pane.HTML(f"<div style='text-align:right;color:white'>Signed in as <b>{escape(USER)}</b> &nbsp; "
                          "<a href='/logout' style='color:white'>Sign out</a></div>")],
-    main=[tabs, pn.pane.HTML("<small>Admission, ICU and outcome fields are modelled on the WHO COVID-19 case report "
-                             "form. This is not a WHO product or a certified medical record system.</small>")],
+    main=[title_bar, page_area,
+          pn.pane.HTML("<small style='color:#52606d'>Admission, ICU and outcome fields are modelled on the WHO COVID-19 "
+                       "case report form. This is not a WHO product or a certified medical record system.</small>")],
 ).servable(title="COVID-19 admissions and fees")

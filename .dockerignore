@@ -3,3 +3,6 @@
 !db.py
 !requirements.txt
 !importer.py
+!charts.py
+!invoice_pdf.py
+!world.txt

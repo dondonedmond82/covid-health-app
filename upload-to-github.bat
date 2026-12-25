@@ -115,11 +115,11 @@ rem and only unchanged sample Excel files are copied.
  "$n=0; foreach($t in @($setup,[IO.File]::ReadAllText($env:SELF))){" ^
  "$p=[regex]::Split(($t -replace '\r',''),'(?m)^:::FILE (\S+)\n');" ^
  "for($i=1;$i -lt $p.Count;$i+=2){[IO.File]::WriteAllText((Join-Path $d $p[$i]),$p[$i+1]); $n++}};" ^
- "if($n -lt 10){throw 'A script file is incomplete. Download both again.'};" ^
+ "if($n -lt 14){throw 'A script file is incomplete. Download both again.'};" ^
  "$clean=$setup -replace '(?m)^(set \x22APP_PASSWORD=)[^\r\n]*(\x22)','$1$2';" ^
  "[IO.File]::WriteAllText((Join-Path $d 'covid-health-setup.bat'),$clean);" ^
  "Copy-Item $env:SELF (Join-Path $d 'upload-to-github.bat') -Force;" ^
- "$ok='E1CB89603B635FACA35309DD2E2DA9F4B7F5CBD25EEA4152BD448402B02B1B3F,854CFCD8EB26AC11DCB766877AC39BBC9D22138F5DC3189CFADBC32183F3ACFF,F692D6A4DF51A10C80ED0037A2A2B620E0B98DC3BB4FAE11343CA39F2008FABF,51F33B5177B599A044187F1636E5D975579945FCBCA902C0E8E51AA056BE985E,7F0F4CA63747AE63A60E4A2BBBD77A609CE20C6A29BAF67226AAD1731407327B'.Split(',');" ^
+ "$ok='96513E4A4F751229A0A537D37FA61C768CC12DBF128BAC0E58299AAA9A7D4C9F,86A48B90717FECFD32EF229DFA7128402D34B60A1DEAF9F3E98912FC05C82185,B6B515B1B0F71F42D96C9831E970749AEDB85E811E09E09B3E9CBEBDDD1D0373,EE0E2F0EE7104279C6110B30C5EFDD2044E907E43CFD8DF081847B1A37CF8AEF,E14609B24AD8D9932B895FCCCAC7C075DD165C08DED709AC23FFA46AEADE28F2'.Split(',');" ^
  "$s=Join-Path $d 'samples'; [void](New-Item -ItemType Directory -Force $s);" ^
  "foreach($x in Get-ChildItem (Join-Path $src 'covid_patients_week_*.xlsx')){" ^
  "if($ok -contains (Get-FileHash $x.FullName -Algorithm SHA256).Hash){Copy-Item $x.FullName $s -Force}" ^
@@ -132,7 +132,7 @@ if errorlevel 1 (
 rem Commit with GitHub's private address, so your e-mail is not published.
 git config user.name "%LOGIN%"
 git config user.email "%USERID%+%LOGIN%@users.noreply.github.com"
-git add -- .gitignore .gitattributes .dockerignore README.md Dockerfile docker-compose.yml requirements.txt app.py db.py importer.py covid-health-setup.bat upload-to-github.bat
+git add -- .gitignore .gitattributes .dockerignore README.md Dockerfile docker-compose.yml requirements.txt app.py db.py importer.py charts.py invoice_pdf.py world.txt version.txt covid-health-setup.bat upload-to-github.bat
 if errorlevel 1 goto fail
 if exist samples\*.xlsx git add -- samples
 git diff --cached --quiet
@@ -193,7 +193,10 @@ A web app to manage COVID-19 patient admissions and hospital fees. It is written
 - **Admissions:** patient details, vital signs, symptoms, ward, and a suggested severity that a clinician confirms
 - **Import:** load patients from Excel files
 - **Patients:** ward and ICU transfers, discharge and outcome, export without names
-- **Fees:** automatic bed-days, services, insurance cover, payments and invoices
+- **Fees:** automatic bed-days, services, insurance cover, payments and PDF invoices
+- **Graphs:** line, area, bar, horizontal bar, histogram, pie, scatter, box plot, heatmap, map and table,
+  each with a description, plus drop-down filters, legends and tooltips
+- **Traceability:** every change goes into a hash-linked chain of blocks, so altered records can be detected
 
 ## Install
 
@@ -212,6 +215,9 @@ Double-click the script again for a menu to start, stop, back up or update the a
 | `app.py` | Web pages |
 | `db.py` | Database and billing rules |
 | `importer.py` | Excel import |
+| `charts.py` | Graphs |
+| `invoice_pdf.py` | PDF invoices |
+| `world.txt` | Country outlines for the map, from Natural Earth (public domain) |
 | `Dockerfile`, `docker-compose.yml` | Container setup |
 | `samples/` | Excel files with invented patients, if included |
 | `upload-to-github.bat` | Uploads the project to GitHub |
@@ -222,6 +228,8 @@ what it installs.
 ## Important
 
 This is a demonstration, not a certified medical record system and not a WHO product. Prices are samples.
+The traceability chain is kept on one computer. It shows changes made outside the app, but it is not a public
+blockchain: someone with full control of the computer could rebuild it.
 Never commit real patient data, `users.json`, `.env` or backups.
 
 The admission, ICU and outcome fields are modelled on the
