@@ -1,0 +1,8 @@
+# Never commit secrets or patient data
+.env
+users.json
+backups/
+*.db
+*.xlsx
+!samples/covid_patients_week_*.xlsx
+__pycache__/

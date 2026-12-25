@@ -1,0 +1,22 @@
+name: covid-health
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${APP_PORT}:5006"
+    environment:
+      APP_PORT: "${APP_PORT}"
+      APP_HOST: "${APP_HOST}"
+      COOKIE_SECRET: "${COOKIE_SECRET}"
+      TZ: "${APP_TZ}"
+    volumes:
+      - health-data:/data
+      - ./users.json:/config/users.json:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:5006/liveness', timeout=4)"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+volumes:
+  health-data:
